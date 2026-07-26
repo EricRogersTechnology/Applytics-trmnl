@@ -1,11 +1,11 @@
-// Applytics — Cloudflare Worker backend for the TRMNL plugin.
+// Applytics - Cloudflare Worker backend for the TRMNL plugin.
 //
 // TRMNL polls this Worker (POST) with a user's App Store Connect credentials
 // (entered in the plugin's Form Fields). The Worker signs an ES256 JWT, pulls
 // the daily Sales reports in parallel, and returns the merge variables the
-// Applytics templates render. STATELESS — nothing is stored or logged.
+// Applytics templates render. STATELESS - nothing is stored or logged.
 //
-// Deploy: Cloudflare dashboard → Workers & Pages → Create Worker → paste → Deploy.
+// Deploy: Cloudflare dashboard -> Workers & Pages -> Create Worker -> paste -> Deploy.
 
 const ASC = 'https://api.appstoreconnect.apple.com/v1/salesReports';
 const EMPTY = {
