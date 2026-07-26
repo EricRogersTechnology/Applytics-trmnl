@@ -102,22 +102,34 @@ function parseTSV(text) {
   return lines.slice(1).map((line) => { const c = line.split('\t'); const row = {}; h.forEach((k, i) => { row[k] = c[i]; }); return row; });
 }
 const isDownload = (pt) => { pt = (pt || '').toUpperCase(); return !pt.startsWith('IA') && !pt.startsWith('7'); };
-function aggregate(rows, appFilter) {
-  let downloads = 0, revenue = 0; const cur = {}; const apps = {};
-  for (const r of (rows || [])) {
+function aggregate(rows, appFilter, appSku) {
+  rows = rows || [];
+  // App SKU -> Apple ID (top-level rows have no Parent Identifier), so in-app
+  // purchases -- whose Parent Identifier is the parent app's SKU -- roll up to it.
+  const skuToId = {};
+  for (const r of rows) {
     const id = (r['Apple Identifier'] || '').trim();
-    if (appFilter && id !== appFilter) continue;
+    const sku = (r['SKU'] || '').trim();
+    if (id && sku && !(r['Parent Identifier'] || '').trim()) skuToId[sku] = id;
+  }
+  let downloads = 0, revenue = 0; const cur = {}; const apps = {};
+  for (const r of rows) {
+    const id = (r['Apple Identifier'] || '').trim();
+    const parentSku = (r['Parent Identifier'] || '').trim();
+    // Keep the app's own rows AND its in-app purchases (Parent Identifier == app SKU).
+    if (appFilter && id !== appFilter && parentSku !== appSku) continue;
     const units = parseInt(r['Units'] || '0', 10) || 0;
     const proceeds = (parseFloat(r['Developer Proceeds'] || '0') || 0) * units;
     const c = (r['Currency of Proceeds'] || 'USD').trim() || 'USD';
     const dl = isDownload(r['Product Type Identifier']);
     if (dl) downloads += units;
     revenue += proceeds; cur[c] = (cur[c] || 0) + proceeds;
-    if (id) {
-      apps[id] = apps[id] || { name: (r['Title'] || '').trim(), downloads: 0, revenue: 0 };
-      if ((r['Title'] || '').trim()) apps[id].name = (r['Title'] || '').trim();
-      if (dl) apps[id].downloads += units;
-      apps[id].revenue += proceeds;
+    const appId = parentSku ? (skuToId[parentSku] || appFilter || id) : id; // IAP -> parent app
+    if (appId) {
+      apps[appId] = apps[appId] || { name: '', downloads: 0, revenue: 0 };
+      if (!parentSku && (r['Title'] || '').trim()) apps[appId].name = (r['Title'] || '').trim();
+      if (dl) apps[appId].downloads += units;
+      apps[appId].revenue += proceeds;
     }
   }
   const currency = Object.keys(cur).sort((a, b) => cur[b] - cur[a])[0] || 'USD';
@@ -154,8 +166,16 @@ async function fetchAppStore(cfg) {
   }));
   const errs = results.filter((r) => r.err);
   if (errs.length === dates.length) throw new Error(errs[0].err); // likely auth/crypto
+  let appSku = '';
+  if (appFilter) {
+    for (const rr of results) {
+      if (!rr.rows) continue;
+      const hit = rr.rows.find((r) => (r['Apple Identifier'] || '').trim() === appFilter && (r['SKU'] || '').trim());
+      if (hit) { appSku = (hit['SKU'] || '').trim(); break; }
+    }
+  }
   const byDate = {};
-  for (const r of results) if (r.rows) byDate[r.date] = aggregate(r.rows, appFilter);
+  for (const r of results) if (r.rows) byDate[r.date] = aggregate(r.rows, appFilter, appSku);
   const have = Object.keys(byDate).sort();
   if (!have.length) return { ...EMPTY };
   const latest = have[have.length - 1];
