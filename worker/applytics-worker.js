@@ -12,6 +12,7 @@ const EMPTY = {
   has_data: false, updated_at: 'No data yet',
   app_name: '', app_icon: '', app_rating: '-', app_ratings_count: 0,
   downloads_day: 0, downloads_7d: 0, downloads_30d: 0,
+  updates_day: 0, updates_7d: 0, updates_30d: 0,
   revenue_day: '0.00', revenue_7d: '0.00', revenue_30d: '0.00',
   currency: 'USD', apps: [],
 };
@@ -112,7 +113,7 @@ function aggregate(rows, appFilter, appSku) {
     const sku = (r['SKU'] || '').trim();
     if (id && sku && !(r['Parent Identifier'] || '').trim()) skuToId[sku] = id;
   }
-  let downloads = 0, revenue = 0; const cur = {}; const apps = {};
+  let downloads = 0, updates = 0; const cur = {}; const apps = {};
   for (const r of rows) {
     const id = (r['Apple Identifier'] || '').trim();
     const parentSku = (r['Parent Identifier'] || '').trim();
@@ -121,19 +122,19 @@ function aggregate(rows, appFilter, appSku) {
     const units = parseInt(r['Units'] || '0', 10) || 0;
     const proceeds = (parseFloat(r['Developer Proceeds'] || '0') || 0) * units;
     const c = (r['Currency of Proceeds'] || 'USD').trim() || 'USD';
-    const dl = isDownload(r['Product Type Identifier']);
-    if (dl) downloads += units;
-    revenue += proceeds; cur[c] = (cur[c] || 0) + proceeds;
+    const pt = (r['Product Type Identifier'] || '').toUpperCase();
+    if (isDownload(pt)) downloads += units;    // fresh installs (not updates / IAP)
+    if (pt.startsWith('7')) updates += units;  // app updates
+    cur[c] = (cur[c] || 0) + proceeds;         // proceeds kept per currency
     const appId = parentSku ? (skuToId[parentSku] || appFilter || id) : id; // IAP -> parent app
     if (appId) {
       apps[appId] = apps[appId] || { name: '', downloads: 0, revenue: 0 };
       if (!parentSku && (r['Title'] || '').trim()) apps[appId].name = (r['Title'] || '').trim();
-      if (dl) apps[appId].downloads += units;
+      if (isDownload(pt)) apps[appId].downloads += units;
       apps[appId].revenue += proceeds;
     }
   }
-  const currency = Object.keys(cur).sort((a, b) => cur[b] - cur[a])[0] || 'USD';
-  return { downloads, revenue, currency, apps };
+  return { downloads, updates, cur, apps };
 }
 const money = (n) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -151,6 +152,23 @@ async function lookupITunes(id) {
     } catch (e) {}
   }
   return null;
+}
+
+// Convert a { currency: amount } map into one base currency via free ECB rates.
+async function fxRates(base) {
+  try {
+    const r = await fetch(`https://api.frankfurter.app/latest?base=${base}`);
+    if (r.ok) { const j = await r.json(); return j.rates || null; }
+  } catch (e) {}
+  return null;
+}
+function toBase(byCur, base, rates) {
+  let sum = 0;
+  for (const k in byCur) {
+    if (k === base) sum += byCur[k];
+    else if (rates && rates[k]) sum += byCur[k] / rates[k]; // rates[k] = base->k
+  }
+  return sum;
 }
 
 async function fetchAppStore(cfg) {
@@ -180,8 +198,12 @@ async function fetchAppStore(cfg) {
   if (!have.length) return { ...EMPTY };
   const latest = have[have.length - 1];
   const end = new Date(latest + 'T00:00:00Z').getTime();
-  const win = (n) => { let dl = 0, rev = 0; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); if (byDate[dd]) { dl += byDate[dd].downloads; rev += byDate[dd].revenue; } } return { dl, rev }; };
+  const win = (n) => { let dl = 0, up = 0; const cur = {}; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (a) { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; } } return { dl, up, cur }; };
   const t = win(1), w7 = win(7), w30 = win(30);
+  const baseCur = Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
+  const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur)]);
+  const rates = allCurs.size > 1 ? await fxRates(baseCur) : null;
+  const tRev = toBase(t.cur, baseCur, rates), w7Rev = toBase(w7.cur, baseCur, rates), w30Rev = toBase(w30.cur, baseCur, rates);
   const at = {};
   for (let i = 0; i < 30; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (!a) continue;
     for (const [id, info] of Object.entries(a.apps)) { at[id] = at[id] || { name: info.name, downloads: 0, revenue: 0 }; if (info.name) at[id].name = info.name; at[id].downloads += info.downloads; at[id].revenue += info.revenue; } }
@@ -210,7 +232,8 @@ async function fetchAppStore(cfg) {
     app_name: primary.name, app_icon: cfg.app_icon_url || primary.icon,
     app_rating: primary.rating, app_ratings_count: primary.ratings_count,
     downloads_day: t.dl, downloads_7d: w7.dl, downloads_30d: w30.dl,
-    revenue_day: money(t.rev), revenue_7d: money(w7.rev), revenue_30d: money(w30.rev),
-    currency: byDate[latest].currency || 'USD', apps,
+    updates_day: t.up, updates_7d: w7.up, updates_30d: w30.up,
+    revenue_day: money(tRev), revenue_7d: money(w7Rev), revenue_30d: money(w30Rev),
+    currency: baseCur, apps,
   };
 }
