@@ -11,9 +11,9 @@ const ASC = 'https://api.appstoreconnect.apple.com/v1/salesReports';
 const EMPTY = {
   has_data: false, updated_at: 'No data yet',
   app_name: '', app_icon: '', app_rating: '-', app_ratings_count: 0,
-  downloads_day: 0, downloads_7d: 0, downloads_30d: 0,
-  updates_day: 0, updates_7d: 0, updates_30d: 0,
-  revenue_day: '0.00', revenue_7d: '0.00', revenue_30d: '0.00',
+  downloads_day: 0, downloads_7d: 0, downloads_30d: 0, downloads_total: 0,
+  updates_day: 0, updates_7d: 0, updates_30d: 0, updates_total: 0,
+  revenue_day: '0.00', revenue_7d: '0.00', revenue_30d: '0.00', revenue_total: '0.00',
   currency: 'USD', apps: [],
 };
 
@@ -86,9 +86,9 @@ async function signToken(keyId, issuerId, pem) {
 }
 
 // --- reports ---
-async function getDaily(token, vendor, date) {
+async function getReport(token, vendor, frequency, date) {
   const qs = new URLSearchParams({
-    'filter[frequency]': 'DAILY', 'filter[reportType]': 'SALES', 'filter[reportSubType]': 'SUMMARY',
+    'filter[frequency]': frequency, 'filter[reportType]': 'SALES', 'filter[reportSubType]': 'SUMMARY',
     'filter[vendorNumber]': vendor, 'filter[reportDate]': date,
   });
   const r = await fetch(`${ASC}?${qs}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/a-gzip' } });
@@ -179,7 +179,7 @@ async function fetchAppStore(cfg) {
   const day = 86400000, today = Date.now();
   const dates = []; for (let o = 1; o <= 32; o++) dates.push(ymd(today - o * day));
   const results = await Promise.all(dates.map(async (d) => {
-    try { return { date: d, rows: await getDaily(token, cfg.vendor_number, d) }; }
+    try { return { date: d, rows: await getReport(token, cfg.vendor_number, 'DAILY', d) }; }
     catch (e) { return { date: d, err: String(e.message || e) }; }
   }));
   const errs = results.filter((r) => r.err);
@@ -200,10 +200,28 @@ async function fetchAppStore(cfg) {
   const end = new Date(latest + 'T00:00:00Z').getTime();
   const win = (n) => { let dl = 0, up = 0; const cur = {}; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (a) { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; } } return { dl, up, cur }; };
   const t = win(1), w7 = win(7), w30 = win(30);
-  const baseCur = Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
-  const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur)]);
+  // --- all-time: completed years (YEARLY) + completed months this year (MONTHLY)
+  // + the current month from the daily reports we already fetched ---
+  const endD = new Date(latest + 'T00:00:00Z');
+  const ey = endD.getUTCFullYear(), em = endD.getUTCMonth() + 1;
+  const relY = (primaryMeta && primaryMeta.releaseDate) ? new Date(primaryMeta.releaseDate).getUTCFullYear() : 0;
+  const startY = relY ? Math.max(relY, ey - 6) : ey - 3;
+  const periods = [];
+  for (let y = startY; y < ey; y++) periods.push(['YEARLY', String(y)]);
+  for (let mo = 1; mo < em; mo++) periods.push(['MONTHLY', `${ey}-${String(mo).padStart(2, '0')}`]);
+  const hist = await Promise.all(periods.slice(-12).map(async ([f, d]) => {
+    try { return await getReport(token, cfg.vendor_number, f, d); } catch (e) { return null; }
+  }));
+  let lifeDl = 0, lifeUp = 0; const lifeCur = {};
+  const addLife = (a) => { lifeDl += a.downloads; lifeUp += a.updates; for (const k in a.cur) lifeCur[k] = (lifeCur[k] || 0) + a.cur[k]; };
+  for (const rows of hist) if (rows) addLife(aggregate(rows, appFilter, appSku));
+  const cmPrefix = `${ey}-${String(em).padStart(2, '0')}`;
+  for (const dd in byDate) if (dd.startsWith(cmPrefix)) addLife(byDate[dd]);
+  const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
+    || Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
+  const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur), ...Object.keys(lifeCur)]);
   const rates = allCurs.size > 1 ? await fxRates(baseCur) : null;
-  const tRev = toBase(t.cur, baseCur, rates), w7Rev = toBase(w7.cur, baseCur, rates), w30Rev = toBase(w30.cur, baseCur, rates);
+  const tRev = toBase(t.cur, baseCur, rates), w7Rev = toBase(w7.cur, baseCur, rates), w30Rev = toBase(w30.cur, baseCur, rates), lifeRev = toBase(lifeCur, baseCur, rates);
   const at = {};
   for (let i = 0; i < 30; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (!a) continue;
     for (const [id, info] of Object.entries(a.apps)) { at[id] = at[id] || { name: info.name, downloads: 0, revenue: 0 }; if (info.name) at[id].name = info.name; at[id].downloads += info.downloads; at[id].revenue += info.revenue; } }
@@ -231,9 +249,9 @@ async function fetchAppStore(cfg) {
     has_data: true, updated_at: latest,
     app_name: primary.name, app_icon: cfg.app_icon_url || primary.icon,
     app_rating: primary.rating, app_ratings_count: primary.ratings_count,
-    downloads_day: t.dl, downloads_7d: w7.dl, downloads_30d: w30.dl,
-    updates_day: t.up, updates_7d: w7.up, updates_30d: w30.up,
-    revenue_day: money(tRev), revenue_7d: money(w7Rev), revenue_30d: money(w30Rev),
+    downloads_day: t.dl, downloads_7d: w7.dl, downloads_30d: w30.dl, downloads_total: lifeDl,
+    updates_day: t.up, updates_7d: w7.up, updates_30d: w30.up, updates_total: lifeUp,
+    revenue_day: money(tRev), revenue_7d: money(w7Rev), revenue_30d: money(w30Rev), revenue_total: money(lifeRev),
     currency: baseCur, apps,
   };
 }
