@@ -14,23 +14,24 @@
     <div class="item"><div class="content">
       <span class="value value--xlarge lg:value--mega">{{ downloads_day }}</span>
       <span class="label">Downloads today</span>
-      <span class="label label--small">{{ updates_day }} updates</span>
+      <span class="label label--small">&middot; {{ updates_day }} updates</span>
     </div></div>
     <div class="item"><div class="content">
       <span class="value value--large lg:value--xlarge">{{ downloads_7d }}</span>
       <span class="label">Last 7 days</span>
-      <span class="label label--small">{{ updates_7d }} updates</span>
+      <span class="label label--small">&middot; {{ updates_7d }} updates</span>
     </div></div>
     <div class="item"><div class="content">
       <span class="value value--large lg:value--xlarge">{{ downloads_30d }}</span>
       <span class="label">Last 30 days</span>
-      <span class="label label--small">{{ updates_30d }} updates</span>
+      <span class="label label--small">&middot; {{ updates_30d }} updates</span>
     </div></div>
     <div class="item"><div class="content">
       <span class="value value--small lg:value">{{ sym }}{{ revenue_30d }}</span>
       <span class="label">Proceeds &middot; 30d</span>
     </div></div>
   </div>
+  <span class="label">All-time {{ downloads_total }} &middot; {{ sym }}{{ revenue_total }}</span>
 </div>
 {% else %}
 <div class="layout layout--col layout--center">

@@ -1,5 +1,9 @@
 {% comment %} Half horizontal (800x240 / 1040x390). {% endcomment %}
 {% if has_data %}
+{% assign sym = currency | append: ' ' %}
+{% if currency == 'USD' %}{% assign sym = '$' %}{% endif %}
+{% if currency == 'EUR' %}{% assign sym = '&euro;' %}{% endif %}
+{% if currency == 'GBP' %}{% assign sym = '&pound;' %}{% endif %}
 <div class="layout layout--col gap--small">
   <div class="flex flex--row" style="align-items: center; gap: 14px; width: 100%; justify-content: flex-start;">
     {% if app_icon != blank %}<img class="image image-dither rounded" src="{{ app_icon }}" width="52" height="52" />{% endif %}
@@ -10,19 +14,20 @@
     <div class="item"><div class="content">
       <span class="value value--large lg:value--xlarge">{{ downloads_day }}</span>
       <span class="label">Today</span>
-      <span class="label label--small">{{ updates_day }} updates</span>
+      <span class="label label--small">&middot; {{ updates_day }} updates</span>
     </div></div>
     <div class="item"><div class="content">
       <span class="value value--large lg:value--xlarge">{{ downloads_7d }}</span>
       <span class="label">7 days</span>
-      <span class="label label--small">{{ updates_7d }} updates</span>
+      <span class="label label--small">&middot; {{ updates_7d }} updates</span>
     </div></div>
     <div class="item"><div class="content">
       <span class="value value--large lg:value--xlarge">{{ downloads_30d }}</span>
       <span class="label">30 days</span>
-      <span class="label label--small">{{ updates_30d }} updates</span>
+      <span class="label label--small">&middot; {{ updates_30d }} updates</span>
     </div></div>
   </div>
+  <span class="label">All-time {{ downloads_total }} &middot; {{ sym }}{{ revenue_total }}</span>
 </div>
 {% else %}
 <div class="layout layout--col layout--center">
