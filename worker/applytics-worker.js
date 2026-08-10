@@ -18,7 +18,7 @@ const EMPTY = {
 };
 
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'GET' && !url.search) {
       return json({ ok: true, service: 'applytics-worker',
@@ -29,7 +29,7 @@ export default {
       for (const k of ['key_id', 'issuer_id', 'private_key', 'vendor_number']) {
         if (!cfg[k]) return json({ ...EMPTY, updated_at: 'Setup needed', error: `Missing ${k}` });
       }
-      return json(await fetchAppStore(cfg));
+      return json(await fetchAppStore(cfg, ctx, new URL(request.url).origin));
     } catch (e) {
       return json({ ...EMPTY, updated_at: 'Error', error: String((e && e.message) || e) });
     }
@@ -171,7 +171,26 @@ function toBase(byCur, base, rates) {
   return sum;
 }
 
-async function fetchAppStore(cfg) {
+async function computeLifetime(token, vendor, appFilter, appSku, byDate, latest, primaryMeta) {
+  const endD = new Date(latest + 'T00:00:00Z');
+  const ey = endD.getUTCFullYear(), em = endD.getUTCMonth() + 1;
+  const relY = (primaryMeta && primaryMeta.releaseDate) ? new Date(primaryMeta.releaseDate).getUTCFullYear() : 0;
+  const startY = relY ? Math.max(relY, ey - 6) : ey - 3;
+  const periods = [];
+  for (let y = startY; y < ey; y++) periods.push(['YEARLY', String(y)]);
+  for (let mo = 1; mo < em; mo++) periods.push(['MONTHLY', `${ey}-${String(mo).padStart(2, '0')}`]);
+  const hist = await Promise.all(periods.slice(-12).map(async ([f, d]) => {
+    try { return await getReport(token, vendor, f, d); } catch (e) { return null; }
+  }));
+  let dl = 0, up = 0; const cur = {};
+  const add = (a) => { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; };
+  for (const rows of hist) if (rows) add(aggregate(rows, appFilter, appSku));
+  const cmPrefix = `${ey}-${String(em).padStart(2, '0')}`;
+  for (const dd in byDate) if (dd.startsWith(cmPrefix)) add(byDate[dd]);
+  return { dl, up, cur };
+}
+
+async function fetchAppStore(cfg, ctx, cacheBase) {
   const token = await signToken(cfg.key_id, cfg.issuer_id, cfg.private_key);
   let appFilter = null;
   if (cfg.app_store_url) { const m = String(cfg.app_store_url).match(/id(\d+)/); if (m) appFilter = m[1]; }
@@ -200,23 +219,13 @@ async function fetchAppStore(cfg) {
   const end = new Date(latest + 'T00:00:00Z').getTime();
   const win = (n) => { let dl = 0, up = 0; const cur = {}; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (a) { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; } } return { dl, up, cur }; };
   const t = win(1), w7 = win(7), w30 = win(30);
-  // --- all-time: completed years (YEARLY) + completed months this year (MONTHLY)
-  // + the current month from the daily reports we already fetched ---
-  const endD = new Date(latest + 'T00:00:00Z');
-  const ey = endD.getUTCFullYear(), em = endD.getUTCMonth() + 1;
-  const relY = (primaryMeta && primaryMeta.releaseDate) ? new Date(primaryMeta.releaseDate).getUTCFullYear() : 0;
-  const startY = relY ? Math.max(relY, ey - 6) : ey - 3;
-  const periods = [];
-  for (let y = startY; y < ey; y++) periods.push(['YEARLY', String(y)]);
-  for (let mo = 1; mo < em; mo++) periods.push(['MONTHLY', `${ey}-${String(mo).padStart(2, '0')}`]);
-  const hist = await Promise.all(periods.slice(-12).map(async ([f, d]) => {
-    try { return await getReport(token, cfg.vendor_number, f, d); } catch (e) { return null; }
-  }));
-  let lifeDl = 0, lifeUp = 0; const lifeCur = {};
-  const addLife = (a) => { lifeDl += a.downloads; lifeUp += a.updates; for (const k in a.cur) lifeCur[k] = (lifeCur[k] || 0) + a.cur[k]; };
-  for (const rows of hist) if (rows) addLife(aggregate(rows, appFilter, appSku));
-  const cmPrefix = `${ey}-${String(em).padStart(2, '0')}`;
-  for (const dd in byDate) if (dd.startsWith(cmPrefix)) addLife(byDate[dd]);
+  // --- all-time: served from a short-lived cache and recomputed in the
+  // background (see waitUntil below), so the slow history fetches never block
+  // the response -- TRMNL times out a poll at 10s. ---
+  let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor until first cache fill
+  const cache = caches.default;
+  const ckey = new Request(`${cacheBase || 'https://applytics.cache'}/__lt/${cfg.vendor_number}/${appFilter || 'all'}`);
+  try { const hit = await cache.match(ckey); if (hit) { const c = await hit.json(); lifeDl = c.dl || 0; lifeUp = c.up || 0; lifeCur = c.cur || {}; } } catch (e) {}
   const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
     || Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
   const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur), ...Object.keys(lifeCur)]);
@@ -245,6 +254,14 @@ async function fetchAppStore(cfg) {
     rating: (meta[id] && meta[id].r) || "-", ratings_count: (meta[id] && meta[id].c) || 0,
   }));
   const primary = apps[0] || { name: "", icon: "", rating: "-", ratings_count: 0 };
+  if (ctx && ctx.waitUntil) {
+    ctx.waitUntil((async () => {
+      try {
+        const fresh = await computeLifetime(token, cfg.vendor_number, appFilter, appSku, byDate, latest, primaryMeta);
+        await cache.put(ckey, new Response(JSON.stringify(fresh), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=21600' } }));
+      } catch (e) {}
+    })());
+  }
   return {
     has_data: true, updated_at: latest,
     app_name: primary.name, app_icon: cfg.app_icon_url || primary.icon,
