@@ -139,11 +139,11 @@ function aggregate(rows, appFilter, appSku) {
 const money = (n) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
 
-// iTunes app metadata (icon + rating). Apple rate-limits this from datacenter
-// IPs and may return 403; the icon then falls back to the optional app_icon_url
-// form field. Looked up "cold" (before the Sales calls) to improve odds.
+// iTunes app metadata (icon + rating). Apple blocks this from datacenter IPs
+// with a hard 403, so retrying doesn't help -- try once, then the icon falls
+// back to the optional app_icon_url form field.
 async function lookupITunes(id) {
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 1; i++) {
     try {
       const r = await fetch(`https://itunes.apple.com/lookup?id=${id}&country=us`, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15', 'Accept': 'application/json' },
@@ -197,10 +197,32 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
   const primaryMeta = appFilter ? await lookupITunes(appFilter) : null;
   const day = 86400000, today = Date.now();
   const dates = []; for (let o = 1; o <= 32; o++) dates.push(ymd(today - o * day));
-  const results = await Promise.all(dates.map(async (d) => {
-    try { return { date: d, rows: await getReport(token, cfg.vendor_number, 'DAILY', d) }; }
-    catch (e) { return { date: d, err: String(e.message || e) }; }
+  // Finalized daily reports never change, so cache each past day and only hit
+  // Apple for the newest few (still settling) plus any cache misses. This keeps
+  // a warm poll to a handful of fetches instead of 32 -- fetching all 32 every
+  // time blew past TRMNL's 10s timeout and flipped the plugin to "degraded".
+  const cache = caches.default;
+  const cbase = cacheBase || 'https://applytics.cache';
+  const dayKey = (d) => new Request(`${cbase}/__day/${cfg.vendor_number}/${d}`);
+  const FRESH = 3; // always re-fetch the newest 3 days (Apple can still restate them)
+  const toStore = [];
+  const results = await Promise.all(dates.map(async (d, idx) => {
+    if (idx >= FRESH) {
+      try { const hit = await cache.match(dayKey(d)); if (hit) return { date: d, rows: await hit.json() }; } catch (e) {}
+    }
+    try {
+      const rows = await getReport(token, cfg.vendor_number, 'DAILY', d);
+      if (idx >= FRESH) toStore.push([d, rows]); // finalized -> cache it (incl. quiet 404 days)
+      return { date: d, rows };
+    } catch (e) { return { date: d, err: String(e.message || e) }; }
   }));
+  if (ctx && ctx.waitUntil && toStore.length) {
+    ctx.waitUntil((async () => {
+      for (const [d, rows] of toStore) {
+        try { await cache.put(dayKey(d), new Response(JSON.stringify(rows == null ? null : rows), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3456000' } })); } catch (e) {}
+      }
+    })());
+  }
   const errs = results.filter((r) => r.err);
   if (errs.length === dates.length) throw new Error(errs[0].err); // likely auth/crypto
   let appSku = '';
@@ -223,9 +245,9 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
   // background (see waitUntil below), so the slow history fetches never block
   // the response -- TRMNL times out a poll at 10s. ---
   let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor until first cache fill
-  const cache = caches.default;
-  const ckey = new Request(`${cacheBase || 'https://applytics.cache'}/__lt/${cfg.vendor_number}/${appFilter || 'all'}`);
-  try { const hit = await cache.match(ckey); if (hit) { const c = await hit.json(); lifeDl = c.dl || 0; lifeUp = c.up || 0; lifeCur = c.cur || {}; } } catch (e) {}
+  const ckey = new Request(`${cbase}/__lt/${cfg.vendor_number}/${appFilter || 'all'}`);
+  let ltFresh = false;
+  try { const hit = await cache.match(ckey); if (hit) { const c = await hit.json(); lifeDl = c.dl || 0; lifeUp = c.up || 0; lifeCur = c.cur || {}; ltFresh = true; } } catch (e) {}
   const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
     || Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
   const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur), ...Object.keys(lifeCur)]);
@@ -254,7 +276,7 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
     rating: (meta[id] && meta[id].r) || "-", ratings_count: (meta[id] && meta[id].c) || 0,
   }));
   const primary = apps[0] || { name: "", icon: "", rating: "-", ratings_count: 0 };
-  if (ctx && ctx.waitUntil) {
+  if (!ltFresh && ctx && ctx.waitUntil) { // rebuild all-time only when its 6h cache is cold
     ctx.waitUntil((async () => {
       try {
         const fresh = await computeLifetime(token, cfg.vendor_number, appFilter, appSku, byDate, latest, primaryMeta);
