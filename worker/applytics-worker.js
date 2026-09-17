@@ -56,7 +56,7 @@ export default {
 // across polls and data centers, and works on *.workers.dev), else a no-op that
 // just makes every poll recompute. Values are JSON; ttl is in seconds.
 function makeStore(env) {
-  const kv = env && env.APPLYTICS_KV;
+  const kv = env && (env.APPLYTICS_KV || env.KV); // accept either binding name
   if (kv) return {
     ok: true,
     get: (k) => kv.get(k, 'json').catch(() => null),
