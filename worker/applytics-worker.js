@@ -2,8 +2,10 @@
 //
 // TRMNL polls this Worker (POST) with a user's App Store Connect credentials
 // (entered in the plugin's Form Fields). The Worker signs an ES256 JWT, pulls
-// the daily Sales reports in parallel, and returns the merge variables the
-// Applytics templates render. STATELESS - nothing is stored or logged.
+// the daily Sales reports, and returns the merge variables the Applytics
+// templates render. Credentials are never stored or logged; only the computed
+// stats are briefly cached at Cloudflare's edge (stale-while-revalidate) so a
+// poll answers instantly and can't trip TRMNL's 10s timeout.
 //
 // Deploy: Cloudflare dashboard -> Workers & Pages -> Create Worker -> paste -> Deploy.
 
@@ -29,7 +31,34 @@ export default {
       for (const k of ['key_id', 'issuer_id', 'private_key', 'vendor_number']) {
         if (!cfg[k]) return json({ ...EMPTY, updated_at: 'Setup needed', error: `Missing ${k}` });
       }
-      return json(await fetchAppStore(cfg, ctx, new URL(request.url).origin));
+      // Stale-while-revalidate: answer TRMNL instantly from the last cached result
+      // and refresh in the background. The slow App Store fetches never run in the
+      // request path, so a poll physically can't cross TRMNL's 10s timeout (what was
+      // flipping the plugin to "degraded"). Served data trails one refresh (~10 min).
+      const origin = url.origin;
+      const cache = caches.default;
+      const appId = (String(cfg.app_store_url || '').match(/id(\d+)/) || [])[1] || 'all';
+      const rkey = new Request(`${origin}/__resp/${cfg.vendor_number}/${appId}`);
+      let cached = null;
+      try { const h = await cache.match(rkey); if (h) cached = await h.json(); } catch (e) {}
+      const stale = !cached || (Date.now() - (cached.ts || 0)) > 600000; // refresh at most every 10 min
+      if (stale && ctx && ctx.waitUntil) {
+        ctx.waitUntil((async () => {
+          try {
+            const data = await fetchAppStore(cfg, ctx, origin);
+            await cache.put(rkey, new Response(JSON.stringify({ data, ts: Date.now() }),
+              { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=86400' } }));
+          } catch (e) {
+            if (!cached) { // surface setup/auth errors instead of an endless "Warming up..."
+              try { await cache.put(rkey, new Response(JSON.stringify({ data: { ...EMPTY, updated_at: 'Error', error: String((e && e.message) || e) }, ts: Date.now() }),
+                { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=86400' } })); } catch (e2) {}
+            }
+          }
+        })());
+      }
+      if (cached && cached.data) return json(cached.data);              // instant, from cache
+      if (ctx && ctx.waitUntil) return json({ ...EMPTY, updated_at: 'Warming up...' }); // first poll; next has data
+      return json(await fetchAppStore(cfg, ctx, origin));               // last resort (no background available)
     } catch (e) {
       return json({ ...EMPTY, updated_at: 'Error', error: String((e && e.message) || e) });
     }
@@ -216,13 +245,11 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
       return { date: d, rows };
     } catch (e) { return { date: d, err: String(e.message || e) }; }
   }));
-  if (ctx && ctx.waitUntil && toStore.length) {
-    ctx.waitUntil((async () => {
-      for (const [d, rows] of toStore) {
-        try { await cache.put(dayKey(d), new Response(JSON.stringify(rows == null ? null : rows), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3456000' } })); } catch (e) {}
-      }
-    })());
-  }
+  // Persist finalized days (we're off the hot path -- fetchAppStore runs inside the
+  // background refresh), so later refreshes only fetch the newest few days.
+  await Promise.all(toStore.map(([d, rows]) =>
+    cache.put(dayKey(d), new Response(JSON.stringify(rows == null ? null : rows),
+      { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3456000' } })).catch(() => {})));
   const errs = results.filter((r) => r.err);
   if (errs.length === dates.length) throw new Error(errs[0].err); // likely auth/crypto
   let appSku = '';
@@ -241,13 +268,20 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
   const end = new Date(latest + 'T00:00:00Z').getTime();
   const win = (n) => { let dl = 0, up = 0; const cur = {}; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (a) { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; } } return { dl, up, cur }; };
   const t = win(1), w7 = win(7), w30 = win(30);
-  // --- all-time: served from a short-lived cache and recomputed in the
-  // background (see waitUntil below), so the slow history fetches never block
-  // the response -- TRMNL times out a poll at 10s. ---
-  let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor until first cache fill
+  // --- all-time: cached for 6h and recomputed here when cold. This whole
+  // function runs in the background refresh, so the slow history fetches never
+  // block TRMNL's poll (10s timeout). ---
+  let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor if history is unavailable
   const ckey = new Request(`${cbase}/__lt/${cfg.vendor_number}/${appFilter || 'all'}`);
   let ltFresh = false;
   try { const hit = await cache.match(ckey); if (hit) { const c = await hit.json(); lifeDl = c.dl || 0; lifeUp = c.up || 0; lifeCur = c.cur || {}; ltFresh = true; } } catch (e) {}
+  if (!ltFresh) { // 6h all-time cache is cold -- recompute now (safe, we're off the hot path)
+    try {
+      const fresh = await computeLifetime(token, cfg.vendor_number, appFilter, appSku, byDate, latest, primaryMeta);
+      lifeDl = fresh.dl; lifeUp = fresh.up; lifeCur = fresh.cur;
+      await cache.put(ckey, new Response(JSON.stringify(fresh), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=21600' } }));
+    } catch (e) {}
+  }
   const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
     || Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
   const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur), ...Object.keys(lifeCur)]);
@@ -276,14 +310,6 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
     rating: (meta[id] && meta[id].r) || "-", ratings_count: (meta[id] && meta[id].c) || 0,
   }));
   const primary = apps[0] || { name: "", icon: "", rating: "-", ratings_count: 0 };
-  if (!ltFresh && ctx && ctx.waitUntil) { // rebuild all-time only when its 6h cache is cold
-    ctx.waitUntil((async () => {
-      try {
-        const fresh = await computeLifetime(token, cfg.vendor_number, appFilter, appSku, byDate, latest, primaryMeta);
-        await cache.put(ckey, new Response(JSON.stringify(fresh), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=21600' } }));
-      } catch (e) {}
-    })());
-  }
   return {
     has_data: true, updated_at: latest,
     app_name: primary.name, app_icon: cfg.app_icon_url || primary.icon,
