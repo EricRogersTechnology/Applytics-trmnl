@@ -305,10 +305,17 @@ async function fetchAppStore(cfg, store) {
     rating: (meta[id] && meta[id].r) || "-", ratings_count: (meta[id] && meta[id].c) || 0,
   }));
   const primary = apps[0] || { name: "", icon: "", rating: "-", ratings_count: 0 };
+  // No featured app (app_store_url unset) and several apps -> the header shows a
+  // combined "All Apps" view; the totals are summed and the full layout lists each
+  // app. With a featured app, the header is that one app as before.
+  const multi = !appFilter && apps.length > 1;
   return {
     has_data: true, updated_at: latest,
-    app_name: primary.name, app_icon: cfg.app_icon_url || primary.icon,
-    app_rating: primary.rating, app_ratings_count: primary.ratings_count,
+    app_name: multi ? 'All Apps' : primary.name,
+    app_icon: multi ? '' : (cfg.app_icon_url || primary.icon),
+    app_rating: multi ? '-' : primary.rating,
+    app_ratings_count: multi ? 0 : primary.ratings_count,
+    app_count: apps.length,
     downloads_day: t.dl, downloads_7d: w7.dl, downloads_30d: w30.dl, downloads_total: lifeDl,
     updates_day: t.up, updates_7d: w7.up, updates_30d: w30.up, updates_total: lifeUp,
     revenue_day: money(tRev), revenue_7d: money(w7Rev), revenue_30d: money(w30Rev), revenue_total: money(lifeRev),
