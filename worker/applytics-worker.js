@@ -3,9 +3,9 @@
 // TRMNL polls this Worker (POST) with a user's App Store Connect credentials
 // (entered in the plugin's Form Fields). The Worker signs an ES256 JWT, pulls
 // the daily Sales reports, and returns the merge variables the Applytics
-// templates render. Credentials are never stored or logged; only the computed
-// stats are briefly cached at Cloudflare's edge (stale-while-revalidate) so a
-// poll answers instantly and can't trip TRMNL's 10s timeout.
+// templates render. Credentials are never stored or logged; computed stats are
+// cached in Workers KV (bind a namespace as APPLYTICS_KV) so polls stay fast and
+// well under TRMNL's 10s timeout. Without KV it still works, recomputing each poll.
 //
 // Deploy: Cloudflare dashboard -> Workers & Pages -> Create Worker -> paste -> Deploy.
 
@@ -31,39 +31,39 @@ export default {
       for (const k of ['key_id', 'issuer_id', 'private_key', 'vendor_number']) {
         if (!cfg[k]) return json({ ...EMPTY, updated_at: 'Setup needed', error: `Missing ${k}` });
       }
-      // Stale-while-revalidate: answer TRMNL instantly from the last cached result
-      // and refresh in the background. The slow App Store fetches never run in the
-      // request path, so a poll physically can't cross TRMNL's 10s timeout (what was
-      // flipping the plugin to "degraded"). Served data trails one refresh (~10 min).
-      const origin = url.origin;
-      const cache = caches.default;
-      const appId = (String(cfg.app_store_url || '').match(/id(\d+)/) || [])[1] || 'all';
-      const rkey = new Request(`${origin}/__resp/${cfg.vendor_number}/${appId}`);
-      let cached = null;
-      try { const h = await cache.match(rkey); if (h) cached = await h.json(); } catch (e) {}
-      const stale = !cached || (Date.now() - (cached.ts || 0)) > 600000; // refresh at most every 10 min
-      if (stale && ctx && ctx.waitUntil) {
-        ctx.waitUntil((async () => {
-          try {
-            const data = await fetchAppStore(cfg, ctx, origin);
-            await cache.put(rkey, new Response(JSON.stringify({ data, ts: Date.now() }),
-              { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=86400' } }));
-          } catch (e) {
-            if (!cached) { // surface setup/auth errors instead of an endless "Warming up..."
-              try { await cache.put(rkey, new Response(JSON.stringify({ data: { ...EMPTY, updated_at: 'Error', error: String((e && e.message) || e) }, ts: Date.now() }),
-                { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=86400' } })); } catch (e2) {}
-            }
-          }
-        })());
-      }
-      if (cached && cached.data) return json(cached.data);              // instant, from cache
-      if (ctx && ctx.waitUntil) return json({ ...EMPTY, updated_at: 'Warming up...' }); // first poll; next has data
-      return json(await fetchAppStore(cfg, ctx, origin));               // last resort (no background available)
+      // Compute the stats, but never let a slow poll cross TRMNL's 10s timeout
+      // (what flips the plugin to "degraded"). Results persist in Workers KV, so
+      // after the first poll every poll is fast. If the work still runs long -- a
+      // cold KV cache -- answer "Warming up..." and let it finish in the background;
+      // KV persists, so the next poll is fast and shows data. (The edge Cache API is
+      // a no-op on *.workers.dev, which is why this uses KV, not caches.default.)
+      const store = makeStore(env);
+      const work = fetchAppStore(cfg, store);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(work.catch(() => {})); // let it finish warming KV even if we bail
+      const raced = await Promise.race([
+        work.then((data) => ({ data })),
+        new Promise((r) => setTimeout(() => r(null), 8000)),
+      ]);
+      if (raced) return json(raced.data);
+      return json({ ...EMPTY, updated_at: 'Warming up...' });
     } catch (e) {
       return json({ ...EMPTY, updated_at: 'Error', error: String((e && e.message) || e) });
     }
   },
 };
+
+// Storage layer: Workers KV if a namespace is bound as APPLYTICS_KV (persists
+// across polls and data centers, and works on *.workers.dev), else a no-op that
+// just makes every poll recompute. Values are JSON; ttl is in seconds.
+function makeStore(env) {
+  const kv = env && env.APPLYTICS_KV;
+  if (kv) return {
+    ok: true,
+    get: (k) => kv.get(k, 'json').catch(() => null),
+    put: (k, v, ttl) => kv.put(k, JSON.stringify(v), ttl ? { expirationTtl: ttl } : undefined).catch(() => {}),
+  };
+  return { ok: false, get: async () => null, put: async () => {} };
+}
 
 const json = (o) => new Response(JSON.stringify(o),
   { headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
@@ -219,25 +219,23 @@ async function computeLifetime(token, vendor, appFilter, appSku, byDate, latest,
   return { dl, up, cur };
 }
 
-async function fetchAppStore(cfg, ctx, cacheBase) {
+async function fetchAppStore(cfg, store) {
   const token = await signToken(cfg.key_id, cfg.issuer_id, cfg.private_key);
   let appFilter = null;
   if (cfg.app_store_url) { const m = String(cfg.app_store_url).match(/id(\d+)/); if (m) appFilter = m[1]; }
   const primaryMeta = appFilter ? await lookupITunes(appFilter) : null;
   const day = 86400000, today = Date.now();
   const dates = []; for (let o = 1; o <= 32; o++) dates.push(ymd(today - o * day));
-  // Finalized daily reports never change, so cache each past day and only hit
-  // Apple for the newest few (still settling) plus any cache misses. This keeps
-  // a warm poll to a handful of fetches instead of 32 -- fetching all 32 every
-  // time blew past TRMNL's 10s timeout and flipped the plugin to "degraded".
-  const cache = caches.default;
-  const cbase = cacheBase || 'https://applytics.cache';
-  const dayKey = (d) => new Request(`${cbase}/__day/${cfg.vendor_number}/${d}`);
+  // Finalized daily reports never change, so cache each past day in KV and only
+  // hit Apple for the newest few (still settling) plus any cache misses. A warm
+  // poll then makes a handful of fetches instead of 32.
+  const dayKey = (d) => `day:${cfg.vendor_number}:${d}`;
   const FRESH = 3; // always re-fetch the newest 3 days (Apple can still restate them)
   const toStore = [];
   const results = await Promise.all(dates.map(async (d, idx) => {
     if (idx >= FRESH) {
-      try { const hit = await cache.match(dayKey(d)); if (hit) return { date: d, rows: await hit.json() }; } catch (e) {}
+      const cd = await store.get(dayKey(d)); // array (rows), {none:true} (quiet day), or null (miss)
+      if (cd != null) return { date: d, rows: Array.isArray(cd) ? cd : null };
     }
     try {
       const rows = await getReport(token, cfg.vendor_number, 'DAILY', d);
@@ -245,11 +243,9 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
       return { date: d, rows };
     } catch (e) { return { date: d, err: String(e.message || e) }; }
   }));
-  // Persist finalized days (we're off the hot path -- fetchAppStore runs inside the
-  // background refresh), so later refreshes only fetch the newest few days.
-  await Promise.all(toStore.map(([d, rows]) =>
-    cache.put(dayKey(d), new Response(JSON.stringify(rows == null ? null : rows),
-      { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=3456000' } })).catch(() => {})));
+  // Persist finalized days in KV (40-day TTL); a quiet day with no report is
+  // stored as {none:true} so we can tell "cached empty" from "never fetched".
+  await Promise.all(toStore.map(([d, rows]) => store.put(dayKey(d), rows == null ? { none: true } : rows, 3456000)));
   const errs = results.filter((r) => r.err);
   if (errs.length === dates.length) throw new Error(errs[0].err); // likely auth/crypto
   let appSku = '';
@@ -268,18 +264,17 @@ async function fetchAppStore(cfg, ctx, cacheBase) {
   const end = new Date(latest + 'T00:00:00Z').getTime();
   const win = (n) => { let dl = 0, up = 0; const cur = {}; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (a) { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; } } return { dl, up, cur }; };
   const t = win(1), w7 = win(7), w30 = win(30);
-  // --- all-time: cached for 6h and recomputed here when cold. This whole
-  // function runs in the background refresh, so the slow history fetches never
-  // block TRMNL's poll (10s timeout). ---
+  // --- all-time: cached in KV for 6h, recomputed here only when cold. ---
   let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor if history is unavailable
-  const ckey = new Request(`${cbase}/__lt/${cfg.vendor_number}/${appFilter || 'all'}`);
+  const ltKey = `lt:${cfg.vendor_number}:${appFilter || 'all'}`;
   let ltFresh = false;
-  try { const hit = await cache.match(ckey); if (hit) { const c = await hit.json(); lifeDl = c.dl || 0; lifeUp = c.up || 0; lifeCur = c.cur || {}; ltFresh = true; } } catch (e) {}
-  if (!ltFresh) { // 6h all-time cache is cold -- recompute now (safe, we're off the hot path)
+  const ltCached = await store.get(ltKey);
+  if (ltCached) { lifeDl = ltCached.dl || 0; lifeUp = ltCached.up || 0; lifeCur = ltCached.cur || {}; ltFresh = true; }
+  if (!ltFresh) { // all-time not cached (6h TTL) -- recompute and store it
     try {
       const fresh = await computeLifetime(token, cfg.vendor_number, appFilter, appSku, byDate, latest, primaryMeta);
       lifeDl = fresh.dl; lifeUp = fresh.up; lifeCur = fresh.cur;
-      await cache.put(ckey, new Response(JSON.stringify(fresh), { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=21600' } }));
+      await store.put(ltKey, fresh, 21600);
     } catch (e) {}
   }
   const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
