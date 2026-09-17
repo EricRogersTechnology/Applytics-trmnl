@@ -23,7 +23,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'GET' && !url.search) {
-      return json({ ok: true, service: 'applytics-worker',
+      return json({ ok: true, service: 'applytics-worker', kv: !!(env && env.APPLYTICS_KV),
         usage: 'POST {key_id, issuer_id, private_key, vendor_number, app_store_url?}' });
     }
     try {
