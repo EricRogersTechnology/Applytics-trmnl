@@ -85,6 +85,9 @@ async function readConfig(request) {
     issuer_id: pick('issuer_id', 'asc_issuer_id'),
     private_key: String(pick('private_key', 'asc_private_key') || '').replace(/\\n/g, '\n').trim(),
     vendor_number: pick('vendor_number', 'asc_vendor_number'),
+    // One field may hold several vendor numbers (comma/space separated) -- e.g. an LLC
+    // switch, where the new number has the recent sales and the old one the history.
+    vendor_numbers: String(pick('vendor_number', 'asc_vendor_number') || '').split(/[\s,]+/).map((s) => s.trim()).filter(Boolean),
     app_store_url: pick('app_store_url', 'asc_app_url') || '',
     app_icon_url: pick('app_icon_url', 'icon') || '',
   };
@@ -115,15 +118,18 @@ async function signToken(keyId, issuerId, pem) {
 }
 
 // --- reports ---
+// Returns parsed rows, [] for a real "no sales" day (a true zero), or null when the
+// report just isn't published yet. Both of those are HTTP 404 -- told apart by the
+// error detail ("There were no sales..." = zero; anything else = pending).
 async function getReport(token, vendor, frequency, date) {
   const qs = new URLSearchParams({
     'filter[frequency]': frequency, 'filter[reportType]': 'SALES', 'filter[reportSubType]': 'SUMMARY',
-    'filter[vendorNumber]': vendor, 'filter[reportDate]': date,
+    'filter[version]': '1_0', 'filter[vendorNumber]': vendor, 'filter[reportDate]': date,
   });
   const r = await fetch(`${ASC}?${qs}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/a-gzip' } });
-  if (r.status === 404) return null;
-  if (r.status !== 200) throw new Error(`Apple HTTP ${r.status}`);
-  return parseTSV(await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).text());
+  if (r.status === 200) return parseTSV(await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).text());
+  if (r.status === 404) { let d = ''; try { d = await r.text(); } catch (e) {} return /no sales/i.test(d) ? [] : null; }
+  throw new Error(`Apple HTTP ${r.status}`);
 }
 function parseTSV(text) {
   const lines = text.split('\n').filter((l) => l.trim());
@@ -131,7 +137,12 @@ function parseTSV(text) {
   const h = lines[0].split('\t');
   return lines.slice(1).map((line) => { const c = line.split('\t'); const row = {}; h.forEach((k, i) => { row[k] = c[i]; }); return row; });
 }
-const isDownload = (pt) => { pt = (pt || '').toUpperCase(); return !pt.startsWith('IA') && !pt.startsWith('7'); };
+// Exact App Store Connect "Product Type Identifier" codes (see the asc-sales-rules note).
+const DOWNLOAD_TYPES = new Set(['1', '1F', '1T', '1E', '1EP', '1EU', 'F1', '1-B', 'F1-B']); // first-time installs + bundles
+const UPDATE_TYPES = new Set(['7', '7F', '7T', 'F7']);                                       // app updates (never a download)
+const IAP_TYPES = new Set(['IA1', 'IA1-M', 'IA9', 'IA9-M', 'IAY', 'IAY-M', 'FI1']);          // in-app purchases
+// Re-downloads (3, 3F) and restored IAP (IA3) are deliberately counted as neither.
+const ptClass = (pt) => { pt = (pt || '').toUpperCase().trim(); return DOWNLOAD_TYPES.has(pt) ? 'dl' : UPDATE_TYPES.has(pt) ? 'up' : IAP_TYPES.has(pt) ? 'iap' : ''; };
 function aggregate(rows, appFilter, appSku) {
   rows = rows || [];
   // App SKU -> Apple ID (top-level rows have no Parent Identifier), so in-app
@@ -151,15 +162,15 @@ function aggregate(rows, appFilter, appSku) {
     const units = parseInt(r['Units'] || '0', 10) || 0;
     const proceeds = (parseFloat(r['Developer Proceeds'] || '0') || 0) * units;
     const c = (r['Currency of Proceeds'] || 'USD').trim() || 'USD';
-    const pt = (r['Product Type Identifier'] || '').toUpperCase();
-    if (isDownload(pt)) downloads += units;    // fresh installs (not updates / IAP)
-    if (pt.startsWith('7')) updates += units;  // app updates
-    cur[c] = (cur[c] || 0) + proceeds;         // proceeds kept per currency
+    const cls = ptClass(r['Product Type Identifier']); // 'dl' | 'up' | 'iap' | '' (re-download/restored -> skip)
+    if (cls === 'dl') downloads += units;      // first-time installs + bundles
+    else if (cls === 'up') updates += units;   // app updates
+    cur[c] = (cur[c] || 0) + proceeds;         // proceeds per currency (paid installs + IAP carry it)
     const appId = parentSku ? (skuToId[parentSku] || appFilter || id) : id; // IAP -> parent app
     if (appId) {
       apps[appId] = apps[appId] || { name: '', downloads: 0, revenue: 0 };
       if (!parentSku && (r['Title'] || '').trim()) apps[appId].name = (r['Title'] || '').trim();
-      if (isDownload(pt)) apps[appId].downloads += units;
+      if (cls === 'dl') apps[appId].downloads += units;
       apps[appId].revenue += proceeds;
     }
   }
@@ -200,7 +211,7 @@ function toBase(byCur, base, rates) {
   return sum;
 }
 
-async function computeLifetime(token, vendor, appFilter, appSku, byDate, latest, primaryMeta) {
+async function computeLifetime(token, vendors, appFilter, appSku, byDate, latest, primaryMeta, budget) {
   const endD = new Date(latest + 'T00:00:00Z');
   const ey = endD.getUTCFullYear(), em = endD.getUTCMonth() + 1;
   const relY = (primaryMeta && primaryMeta.releaseDate) ? new Date(primaryMeta.releaseDate).getUTCFullYear() : 0;
@@ -208,44 +219,62 @@ async function computeLifetime(token, vendor, appFilter, appSku, byDate, latest,
   const periods = [];
   for (let y = startY; y < ey; y++) periods.push(['YEARLY', String(y)]);
   for (let mo = 1; mo < em; mo++) periods.push(['MONTHLY', `${ey}-${String(mo).padStart(2, '0')}`]);
+  let complete = true;
   const hist = await Promise.all(periods.slice(-12).map(async ([f, d]) => {
-    try { return await getReport(token, vendor, f, d); } catch (e) { return null; }
+    const parts = await Promise.all(vendors.map(async (vn) => {
+      if (budget.n <= 0) { complete = false; return null; } // out of fetch budget -> don't cache a partial
+      budget.n--;
+      try { return await getReport(token, vn, f, d); } catch (e) { return null; }
+    }));
+    const arrs = parts.filter((x) => Array.isArray(x)); // definitive (rows or real zero)
+    return arrs.length ? [].concat(...arrs) : null;
   }));
   let dl = 0, up = 0; const cur = {};
   const add = (a) => { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; };
   for (const rows of hist) if (rows) add(aggregate(rows, appFilter, appSku));
   const cmPrefix = `${ey}-${String(em).padStart(2, '0')}`;
   for (const dd in byDate) if (dd.startsWith(cmPrefix)) add(byDate[dd]);
-  return { dl, up, cur };
+  return { dl, up, cur, complete };
 }
 
 async function fetchAppStore(cfg, store) {
   const token = await signToken(cfg.key_id, cfg.issuer_id, cfg.private_key);
+  const vendors = cfg.vendor_numbers.length ? cfg.vendor_numbers : [cfg.vendor_number];
   let appFilter = null;
   if (cfg.app_store_url) { const m = String(cfg.app_store_url).match(/id(\d+)/); if (m) appFilter = m[1]; }
   const primaryMeta = appFilter ? await lookupITunes(appFilter) : null;
   const day = 86400000, today = Date.now();
   const dates = []; for (let o = 1; o <= 32; o++) dates.push(ymd(today - o * day));
-  // Finalized daily reports never change, so cache each past day in KV and only
-  // hit Apple for the newest few (still settling) plus any cache misses. A warm
-  // poll then makes a handful of fetches instead of 32.
-  const dayKey = (d) => `day:${cfg.vendor_number}:${d}`;
-  const FRESH = 3; // always re-fetch the newest 3 days (Apple can still restate them)
+  // Finalized daily reports never change, so cache each (vendor, day) in KV and only
+  // hit Apple for the newest few (still settling) plus cache misses. When the account
+  // spans several vendor numbers (e.g. an LLC switch) we query ALL of them and sum --
+  // the old number holds the history, the new one has the recent days.
+  const dayKey = (vn, d) => `day:${vn}:${d}`;
+  const FRESH = 3;          // always re-fetch the newest 3 days (Apple can still restate them)
+  const budget = { n: 40 }; // cap Apple fetches/poll under Cloudflare's 50-subrequest limit; KV fills the rest next poll
   const toStore = [];
   const results = await Promise.all(dates.map(async (d, idx) => {
-    if (idx >= FRESH) {
-      const cd = await store.get(dayKey(d)); // array (rows), {none:true} (quiet day), or null (miss)
-      if (cd != null) return { date: d, rows: Array.isArray(cd) ? cd : null };
-    }
-    try {
-      const rows = await getReport(token, cfg.vendor_number, 'DAILY', d);
-      if (idx >= FRESH) toStore.push([d, rows]); // finalized -> cache it (incl. quiet 404 days)
-      return { date: d, rows };
-    } catch (e) { return { date: d, err: String(e.message || e) }; }
+    const recent = idx < FRESH;
+    const perVendor = await Promise.all(vendors.map(async (vn) => {
+      if (!recent) {
+        const cd = await store.get(dayKey(vn, d));            // array/[] (cached report) or null (miss)
+        if (cd != null) return Array.isArray(cd) ? cd : [];  // tolerate the old {none:true} sentinel as a zero
+      }
+      if (budget.n <= 0) return undefined;                   // out of budget -> leave for a later poll
+      budget.n--;
+      try {
+        const rows = await getReport(token, vn, 'DAILY', d);  // array | [] (zero) | null (pending)
+        if (!recent && rows != null) toStore.push([dayKey(vn, d), rows]); // cache definitive days only
+        return rows;
+      } catch (e) { return { err: String(e.message || e) }; }
+    }));
+    const arrs = perVendor.filter((x) => Array.isArray(x));   // definitive (rows or real zero)
+    if (arrs.length === vendors.length) return { date: d, rows: [].concat(...arrs) };
+    const err = perVendor.find((x) => x && x.err);
+    if (err && !arrs.length) return { date: d, err: err.err };
+    return { date: d, rows: null };                           // pending / partial / budget-skipped -> skip this poll
   }));
-  // Persist finalized days in KV (40-day TTL); a quiet day with no report is
-  // stored as {none:true} so we can tell "cached empty" from "never fetched".
-  await Promise.all(toStore.map(([d, rows]) => store.put(dayKey(d), rows == null ? { none: true } : rows, 3456000)));
+  await Promise.all(toStore.map(([k, rows]) => store.put(k, rows, 3456000))); // rows is an array ([] = a real zero day)
   const errs = results.filter((r) => r.err);
   if (errs.length === dates.length) throw new Error(errs[0].err); // likely auth/crypto
   let appSku = '';
@@ -266,15 +295,15 @@ async function fetchAppStore(cfg, store) {
   const t = win(1), w7 = win(7), w30 = win(30);
   // --- all-time: cached in KV for 6h, recomputed here only when cold. ---
   let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor if history is unavailable
-  const ltKey = `lt:${cfg.vendor_number}:${appFilter || 'all'}`;
+  const ltKey = `lt:${vendors.join('+')}:${appFilter || 'all'}`;
   let ltFresh = false;
   const ltCached = await store.get(ltKey);
   if (ltCached) { lifeDl = ltCached.dl || 0; lifeUp = ltCached.up || 0; lifeCur = ltCached.cur || {}; ltFresh = true; }
-  if (!ltFresh) { // all-time not cached (6h TTL) -- recompute and store it
+  if (!ltFresh) { // not cached (6h TTL) -- recompute; only cache it if the fetch budget let it finish
     try {
-      const fresh = await computeLifetime(token, cfg.vendor_number, appFilter, appSku, byDate, latest, primaryMeta);
+      const fresh = await computeLifetime(token, vendors, appFilter, appSku, byDate, latest, primaryMeta, budget);
       lifeDl = fresh.dl; lifeUp = fresh.up; lifeCur = fresh.cur;
-      await store.put(ltKey, fresh, 21600);
+      if (fresh.complete) await store.put(ltKey, { dl: fresh.dl, up: fresh.up, cur: fresh.cur }, 21600);
     } catch (e) {}
   }
   const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
