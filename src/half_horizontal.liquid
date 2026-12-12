@@ -4,7 +4,7 @@
 {% if currency == 'USD' %}{% assign sym = '$' %}{% endif %}
 {% if currency == 'EUR' %}{% assign sym = '&euro;' %}{% endif %}
 {% if currency == 'GBP' %}{% assign sym = '&pound;' %}{% endif %}
-<div class="layout layout--col gap--small">
+<div class="layout layout--col{% if app_icon == blank %} layout--top{% endif %} gap--small">
   <div class="flex flex--row" style="align-items: center; gap: 14px; width: 100%; justify-content: flex-start;">
     {% if app_icon != blank %}<img class="image image-dither rounded" src="{{ app_icon }}" width="52" height="52" />{% endif %}
     <span class="title title--large lg:title--xlarge">{{ app_name }}</span>
