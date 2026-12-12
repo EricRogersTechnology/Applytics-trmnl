@@ -5,7 +5,8 @@
 // the daily Sales reports, and returns the merge variables the Applytics
 // templates render. Credentials are never stored or logged; computed stats are
 // cached in Workers KV (bind a namespace as APPLYTICS_KV) so polls stay fast and
-// well under TRMNL's 10s timeout. Without KV it still works, recomputing each poll.
+// well under TRMNL's 10s timeout. The KV binding is required: a cold start needs more
+// reports than one poll may fetch, so it has to pick up where the last poll stopped.
 //
 // Deploy: Cloudflare dashboard -> Workers & Pages -> Create Worker -> paste -> Deploy.
 
@@ -23,7 +24,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'GET' && !url.search) {
-      return json({ ok: true, service: 'applytics-worker', kv: !!(env && env.APPLYTICS_KV),
+      return json({ ok: true, service: 'applytics-worker', kv: !!(env && (env.APPLYTICS_KV || env.KV)), version: '2026-12-12',
         usage: 'POST {key_id, issuer_id, private_key, vendor_number, app_store_url?}' });
     }
     try {
@@ -31,21 +32,22 @@ export default {
       for (const k of ['key_id', 'issuer_id', 'private_key', 'vendor_number']) {
         if (!cfg[k]) return json({ ...EMPTY, updated_at: 'Setup needed', error: `Missing ${k}` });
       }
-      // Compute the stats, but never let a slow poll cross TRMNL's 10s timeout
-      // (what flips the plugin to "degraded"). Results persist in Workers KV, so
-      // after the first poll every poll is fast. If the work still runs long -- a
-      // cold KV cache -- answer "Warming up..." and let it finish in the background;
-      // KV persists, so the next poll is fast and shows data. (The edge Cache API is
+      // Compute the stats, but never let a slow poll cross TRMNL's 10s timeout (what
+      // flips the plugin to "degraded"). Apple's reports persist in Workers KV, so a cold
+      // start fills up over a few polls and every poll after that is fast. Until every
+      // report a total needs is in hand we answer with the last complete result, or
+      // "Warming up..." -- never with a partial (too low) number. (The edge Cache API is
       // a no-op on *.workers.dev, which is why this uses KV, not caches.default.)
       const store = makeStore(env);
-      const work = fetchAppStore(cfg, store);
-      if (ctx && ctx.waitUntil) ctx.waitUntil(work.catch(() => {})); // let it finish warming KV even if we bail
-      const raced = await Promise.race([
-        work.then((data) => ({ data })),
-        new Promise((r) => setTimeout(() => r(null), 8000)),
-      ]);
-      if (raced) return json(raced.data);
-      return json({ ...EMPTY, updated_at: 'Warming up...' });
+      if (!store.ok) return json({ ...EMPTY, updated_at: 'Setup needed', error: 'Bind a KV namespace as APPLYTICS_KV' });
+      const S = await openSession(cfg, store);
+      const work = fetchAppStore(cfg, S);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(work.catch(() => {})); // keep warming KV even if we bail
+      const raced = await Promise.race([work, new Promise((r) => setTimeout(() => r(null), 8000))]);
+      if (raced) return json(raced);
+      // S.authed: Apple accepted this key on this poll, so the caller may see stored results.
+      const last = S.authed ? await S.store.get(S.lastKey) : null;
+      return json(last || { ...EMPTY, updated_at: 'Warming up...' });
     } catch (e) {
       return json({ ...EMPTY, updated_at: 'Error', error: String((e && e.message) || e) });
     }
@@ -53,8 +55,8 @@ export default {
 };
 
 // Storage layer: Workers KV if a namespace is bound as APPLYTICS_KV (persists
-// across polls and data centers, and works on *.workers.dev), else a no-op that
-// just makes every poll recompute. Values are JSON; ttl is in seconds.
+// across polls and data centers, and works on *.workers.dev), else a no-op.
+// Values are JSON; ttl is in seconds.
 function makeStore(env) {
   const kv = env && (env.APPLYTICS_KV || env.KV); // accept either binding name
   if (kv) return {
@@ -118,9 +120,9 @@ async function signToken(keyId, issuerId, pem) {
 }
 
 // --- reports ---
-// Returns parsed rows, [] for a real "no sales" day (a true zero), or null when the
-// report just isn't published yet. Both of those are HTTP 404 -- told apart by the
-// error detail ("There were no sales..." = zero; anything else = pending).
+// Returns parsed rows, [] when Apple says nothing sold (or the period is past its
+// retention), or null when the report isn't available. "No sales" and "not available"
+// are both HTTP 404 -- only the error detail tells them apart.
 async function getReport(token, vendor, frequency, date) {
   const qs = new URLSearchParams({
     'filter[frequency]': frequency, 'filter[reportType]': 'SALES', 'filter[reportSubType]': 'SUMMARY',
@@ -128,56 +130,73 @@ async function getReport(token, vendor, frequency, date) {
   });
   const r = await fetch(`${ASC}?${qs}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/a-gzip' } });
   if (r.status === 200) return parseTSV(await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).text());
-  if (r.status === 404) { let d = ''; try { d = await r.text(); } catch (e) {} return /no sales/i.test(d) ? [] : null; }
-  throw new Error(`Apple HTTP ${r.status}`);
+  let detail = ''; try { detail = await r.text(); } catch (e) {}
+  if (r.status !== 401 && r.status !== 403 && /no longer available/i.test(detail)) return [];
+  if (r.status === 404) return /no sales/i.test(detail) ? [] : null;
+  const err = new Error(`Apple HTTP ${r.status}`); err.status = r.status;
+  throw err;
 }
 function parseTSV(text) {
-  const lines = text.split('\n').filter((l) => l.trim());
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
   if (!lines.length) return [];
   const h = lines[0].split('\t');
   return lines.slice(1).map((line) => { const c = line.split('\t'); const row = {}; h.forEach((k, i) => { row[k] = c[i]; }); return row; });
 }
-// Exact App Store Connect "Product Type Identifier" codes (see the asc-sales-rules note).
-const DOWNLOAD_TYPES = new Set(['1', '1F', '1T', '1E', '1EP', '1EU', 'F1', '1-B', 'F1-B']); // first-time installs + bundles
-const UPDATE_TYPES = new Set(['7', '7F', '7T', 'F7']);                                       // app updates (never a download)
-const IAP_TYPES = new Set(['IA1', 'IA1-M', 'IA9', 'IA9-M', 'IAY', 'IAY-M', 'FI1']);          // in-app purchases
-// Re-downloads (3, 3F) and restored IAP (IA3) are deliberately counted as neither.
-const ptClass = (pt) => { pt = (pt || '').toUpperCase().trim(); return DOWNLOAD_TYPES.has(pt) ? 'dl' : UPDATE_TYPES.has(pt) ? 'up' : IAP_TYPES.has(pt) ? 'iap' : ''; };
-function aggregate(rows, appFilter, appSku) {
-  rows = rows || [];
-  // App SKU -> Apple ID (top-level rows have no Parent Identifier), so in-app
-  // purchases -- whose Parent Identifier is the parent app's SKU -- roll up to it.
-  const skuToId = {};
+// App Store Connect "Product Type Identifier" codes, matched by prefix (same rule as
+// Orbit's App Sales): 1*, F1* = first-time downloads and bundles; 7*, F7* = updates;
+// IA*, FI* = in-app purchases. Re-downloads (3, 3F), restored purchases (IA3) and
+// unknown codes count as neither downloads nor updates.
+const ptClass = (pt) => {
+  pt = (pt || '').toUpperCase().trim();
+  if (pt.startsWith('IA3')) return '';
+  if (/^(IA|FI)/.test(pt)) return 'iap';
+  if (/^F?7/.test(pt)) return 'up';
+  if (/^F?1/.test(pt)) return 'dl';
+  return '';
+};
+const cell = (r, k) => (r[k] || '').trim();
+// App SKU -> Apple ID. An in-app purchase's Parent Identifier is its app's SKU, and the
+// app itself may have no row in that same report, so this is built from ALL reports.
+function learnSkus(rows, skuToId) {
   for (const r of rows) {
-    const id = (r['Apple Identifier'] || '').trim();
-    const sku = (r['SKU'] || '').trim();
-    if (id && sku && !(r['Parent Identifier'] || '').trim()) skuToId[sku] = id;
+    const id = cell(r, 'Apple Identifier'), sku = cell(r, 'SKU');
+    if (id && sku && !cell(r, 'Parent Identifier')) skuToId[sku] = id;
   }
-  let downloads = 0, updates = 0; const cur = {}; const apps = {};
+}
+const addMoney = (to, from) => { for (const k in from) to[k] = (to[k] || 0) + from[k]; return to; };
+const newTotal = () => ({ dl: 0, up: 0, cur: {}, apps: {} });
+function aggregate(rows, appFilter, skuToId, out = newTotal()) {
   for (const r of rows) {
-    const id = (r['Apple Identifier'] || '').trim();
-    const parentSku = (r['Parent Identifier'] || '').trim();
-    // Keep the app's own rows AND its in-app purchases (Parent Identifier == app SKU).
-    if (appFilter && id !== appFilter && parentSku !== appSku) continue;
-    const units = parseInt(r['Units'] || '0', 10) || 0;
-    const proceeds = (parseFloat(r['Developer Proceeds'] || '0') || 0) * units;
-    const c = (r['Currency of Proceeds'] || 'USD').trim() || 'USD';
-    const cls = ptClass(r['Product Type Identifier']); // 'dl' | 'up' | 'iap' | '' (re-download/restored -> skip)
-    if (cls === 'dl') downloads += units;      // first-time installs + bundles
-    else if (cls === 'up') updates += units;   // app updates
-    cur[c] = (cur[c] || 0) + proceeds;         // proceeds per currency (paid installs + IAP carry it)
-    const appId = parentSku ? (skuToId[parentSku] || appFilter || id) : id; // IAP -> parent app
-    if (appId) {
-      apps[appId] = apps[appId] || { name: '', downloads: 0, revenue: 0 };
-      if (!parentSku && (r['Title'] || '').trim()) apps[appId].name = (r['Title'] || '').trim();
-      if (cls === 'dl') apps[appId].downloads += units;
-      apps[appId].revenue += proceeds;
-    }
+    const parentSku = cell(r, 'Parent Identifier');
+    const appId = parentSku ? (skuToId[parentSku] || parentSku) : cell(r, 'Apple Identifier'); // IAP -> parent app
+    if (appFilter && appId !== appFilter) continue;
+    const units = parseInt(r['Units'] || '0', 10) || 0;                          // negative = refund
+    const proceeds = (parseFloat(r['Developer Proceeds'] || '0') || 0) * units;  // the column is per unit
+    const c = cell(r, 'Currency of Proceeds').toUpperCase() || 'USD';
+    const cls = ptClass(r['Product Type Identifier']);
+    if (cls === 'dl') out.dl += units;
+    else if (cls === 'up') out.up += units;
+    addMoney(out.cur, { [c]: proceeds });      // one total per currency, converted at the end
+    if (!appId) continue;
+    const app = out.apps[appId] = out.apps[appId] || { name: '', downloads: 0, cur: {} };
+    if (!parentSku && cell(r, 'Title')) app.name = cell(r, 'Title');
+    if (cls === 'dl') app.downloads += units;
+    addMoney(app.cur, { [c]: proceeds });
   }
-  return { downloads, updates, cur, apps };
+  return out;
 }
 const money = (n) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const DAY = 86400000;
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
+const shiftDay = (d, n) => ymd(Date.parse(d + 'T00:00:00Z') + n * DAY);
+// Apple's report days are Pacific Time. Counting back from the UTC date pointed at a
+// day that hadn't finished yet every afternoon and evening (Pacific).
+function pacificNow() {
+  const p = {};
+  for (const { type, value } of new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit' }).formatToParts(new Date())) p[type] = value;
+  return { date: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) };
+}
 
 // iTunes app metadata (icon + rating). Apple blocks this from datacenter IPs
 // with a hard 403, so retrying doesn't help -- try once, then the icon falls
@@ -194,130 +213,174 @@ async function lookupITunes(id) {
   return null;
 }
 
-// Convert a { currency: amount } map into one base currency via free ECB rates.
-async function fxRates(base) {
+// Exchange rates for one base currency from frankfurter.dev. Its v2 API also covers the
+// currencies Apple pays in that the ECB doesn't publish (TWD, AED, SAR, CLP...), which v1
+// leaves out. Kept in KV for 12h, with the last known rates as a fallback.
+async function fxRates(base, needed, store) {
+  const covers = (r) => r && needed.every((c) => c === base || r[c]);
+  const saved = await store.get(`fx:${base}`);
+  if (saved && Date.now() - saved.at < 43200000 && covers(saved.rates)) return saved.rates;
+  const rates = { ...((saved && saved.rates) || {}) };
   try {
-    const r = await fetch(`https://api.frankfurter.app/latest?base=${base}`);
-    if (r.ok) { const j = await r.json(); return j.rates || null; }
+    const r = await fetch(`https://api.frankfurter.dev/v2/rates?base=${base}&quotes=${needed.filter((c) => c !== base).join(',')}`);
+    if (r.ok) for (const x of await r.json()) rates[x.quote] = x.rate;
   } catch (e) {}
-  return null;
+  if (covers(rates)) await store.put(`fx:${base}`, { at: Date.now(), rates }, 2592000);
+  return rates;
 }
 function toBase(byCur, base, rates) {
   let sum = 0;
-  for (const k in byCur) {
-    if (k === base) sum += byCur[k];
-    else if (rates && rates[k]) sum += byCur[k] / rates[k]; // rates[k] = base->k
-  }
+  for (const k in byCur) sum += k === base ? byCur[k] : (rates[k] ? byCur[k] / rates[k] : 0); // rates[k] = base->k
   return sum;
 }
 
-async function computeLifetime(token, vendors, appFilter, appSku, byDate, latest, primaryMeta, budget) {
-  const endD = new Date(latest + 'T00:00:00Z');
-  const ey = endD.getUTCFullYear(), em = endD.getUTCMonth() + 1;
-  const relY = (primaryMeta && primaryMeta.releaseDate) ? new Date(primaryMeta.releaseDate).getUTCFullYear() : 0;
-  const startY = relY ? Math.max(relY, ey - 6) : ey - 3;
-  const periods = [];
-  for (let y = startY; y < ey; y++) periods.push(['YEARLY', String(y)]);
-  for (let mo = 1; mo < em; mo++) periods.push(['MONTHLY', `${ey}-${String(mo).padStart(2, '0')}`]);
-  let complete = true;
-  const hist = await Promise.all(periods.slice(-12).map(async ([f, d]) => {
-    const parts = await Promise.all(vendors.map(async (vn) => {
-      if (budget.n <= 0) { complete = false; return null; } // out of fetch budget -> don't cache a partial
-      budget.n--;
-      try { return await getReport(token, vn, f, d); } catch (e) { return null; }
-    }));
-    const arrs = parts.filter((x) => Array.isArray(x)); // definitive (rows or real zero)
-    return arrs.length ? [].concat(...arrs) : null;
-  }));
-  let dl = 0, up = 0; const cur = {};
-  const add = (a) => { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; };
-  for (const rows of hist) if (rows) add(aggregate(rows, appFilter, appSku));
-  const cmPrefix = `${ey}-${String(em).padStart(2, '0')}`;
-  for (const dd in byDate) if (dd.startsWith(cmPrefix)) add(byDate[dd]);
-  return { dl, up, cur, complete };
+// --- one poll's state ---
+// Stored reports are filed under a hash of the Issuer ID, and are only ever returned
+// after Apple has accepted the caller's key on this same poll (see S.authed / S.fatal).
+async function openSession(cfg, store) {
+  const token = await signToken(cfg.key_id, cfg.issuer_id, cfg.private_key);
+  const vendors = [...new Set(cfg.vendor_numbers)];
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(cfg.issuer_id).trim())));
+  const scope = [...hash.slice(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const m = String(cfg.app_store_url || '').match(/id(\d+)/);
+  const appFilter = m ? m[1] : null;
+  const view = `${scope}:${vendors.join('+')}:${appFilter || 'all'}`;
+  return { token, vendors, store, scope, appFilter, lastKey: `last2:${view}`, histKey: `hist2:${view}`,
+    budget: 40,        // Apple fetches per poll, under Cloudflare's 50-subrequest limit; KV fills the rest next poll
+    authed: false, fatal: null, lastError: null, memo: new Map() };
 }
 
-async function fetchAppStore(cfg, store) {
-  const token = await signToken(cfg.key_id, cfg.issuer_id, cfg.private_key);
-  const vendors = cfg.vendor_numbers.length ? cfg.vendor_numbers : [cfg.vendor_number];
-  let appFilter = null;
-  if (cfg.app_store_url) { const m = String(cfg.app_store_url).match(/id(\d+)/); if (m) appFilter = m[1]; }
-  const primaryMeta = appFilter ? await lookupITunes(appFilter) : null;
-  const day = 86400000, today = Date.now();
-  const dates = []; for (let o = 1; o <= 32; o++) dates.push(ymd(today - o * day));
-  // Finalized daily reports never change, so cache each (vendor, day) in KV and only
-  // hit Apple for the newest few (still settling) plus cache misses. When the account
-  // spans several vendor numbers (e.g. an LLC switch) we query ALL of them and sum --
-  // the old number holds the history, the new one has the recent days.
-  const dayKey = (vn, d) => `day:${vn}:${d}`;
-  const FRESH = 3;          // always re-fetch the newest 3 days (Apple can still restate them)
-  const budget = { n: 40 }; // cap Apple fetches/poll under Cloudflare's 50-subrequest limit; KV fills the rest next poll
-  const toStore = [];
-  const results = await Promise.all(dates.map(async (d, idx) => {
-    const recent = idx < FRESH;
-    const perVendor = await Promise.all(vendors.map(async (vn) => {
-      if (!recent) {
-        const cd = await store.get(dayKey(vn, d));            // array/[] (cached report) or null (miss)
-        if (cd != null) return Array.isArray(cd) ? cd : [];  // tolerate the old {none:true} sentinel as a zero
-      }
-      if (budget.n <= 0) return undefined;                   // out of budget -> leave for a later poll
-      budget.n--;
-      try {
-        const rows = await getReport(token, vn, 'DAILY', d);  // array | [] (zero) | null (pending)
-        if (!recent && rows != null) toStore.push([dayKey(vn, d), rows]); // cache definitive days only
-        return rows;
-      } catch (e) { return { err: String(e.message || e) }; }
-    }));
-    const arrs = perVendor.filter((x) => Array.isArray(x));   // definitive (rows or real zero)
-    if (arrs.length === vendors.length) return { date: d, rows: [].concat(...arrs) };
-    const err = perVendor.find((x) => x && x.err);
-    if (err && !arrs.length) return { date: d, err: err.err };
-    return { date: d, rows: null };                           // pending / partial / budget-skipped -> skip this poll
-  }));
-  await Promise.all(toStore.map(([k, rows]) => store.put(k, rows, 3456000))); // rows is an array ([] = a real zero day)
-  const errs = results.filter((r) => r.err);
-  if (errs.length === dates.length) throw new Error(errs[0].err); // likely auth/crypto
-  let appSku = '';
-  if (appFilter) {
-    for (const rr of results) {
-      if (!rr.rows) continue;
-      const hit = rr.rows.find((r) => (r['Apple Identifier'] || '').trim() === appFilter && (r['SKU'] || '').trim());
-      if (hit) { appSku = (hit['SKU'] || '').trim(); break; }
+// One report for one vendor: rows | [] (nothing sold) | null (not available) | undefined (couldn't get it this poll).
+// `settled` = old enough that Apple won't change it, so it can be stored.
+async function vendorReport(S, vendor, frequency, date, settled) {
+  const key = `rep2:${S.scope}:${vendor}:${frequency}:${date}`;
+  if (settled) {
+    const c = await S.store.get(key);
+    if (c) return c.rows;
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (S.budget <= 0 || S.fatal) return undefined;
+    S.budget--;
+    try {
+      const rows = await getReport(S.token, vendor, frequency, date);
+      S.authed = true;
+      // "Not available" for a long-finished period (e.g. a retired vendor number) is stored too, or it
+      // would be asked for again on every poll and use up the fetch budget.
+      if (settled) await S.store.put(key, { rows }, rows === null && frequency === 'DAILY' && date > shiftDay(pacificNow().date, -10) ? 86400 : 3456000);
+      return rows;
+    } catch (e) {
+      S.lastError = e;
+      if (e.status >= 400 && e.status < 500 && e.status !== 429) { S.fatal = e; return undefined; } // bad key / vendor number
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 500)); // rate limit, Apple hiccup, network: one retry
     }
   }
-  const byDate = {};
-  for (const r of results) if (r.rows) byDate[r.date] = aggregate(r.rows, appFilter, appSku);
-  const have = Object.keys(byDate).sort();
-  if (!have.length) return { ...EMPTY };
-  const latest = have[have.length - 1];
-  const end = new Date(latest + 'T00:00:00Z').getTime();
-  const win = (n) => { let dl = 0, up = 0; const cur = {}; for (let i = 0; i < n; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (a) { dl += a.downloads; up += a.updates; for (const k in a.cur) cur[k] = (cur[k] || 0) + a.cur[k]; } } return { dl, up, cur }; };
-  const t = win(1), w7 = win(7), w30 = win(30);
-  // --- all-time: cached in KV for 6h, recomputed here only when cold. ---
-  let lifeDl = w30.dl, lifeUp = w30.up, lifeCur = { ...w30.cur }; // floor if history is unavailable
-  const ltKey = `lt:${vendors.join('+')}:${appFilter || 'all'}`;
-  let ltFresh = false;
-  const ltCached = await store.get(ltKey);
-  if (ltCached) { lifeDl = ltCached.dl || 0; lifeUp = ltCached.up || 0; lifeCur = ltCached.cur || {}; ltFresh = true; }
-  if (!ltFresh) { // not cached (6h TTL) -- recompute; only cache it if the fetch budget let it finish
-    try {
-      const fresh = await computeLifetime(token, vendors, appFilter, appSku, byDate, latest, primaryMeta, budget);
-      lifeDl = fresh.dl; lifeUp = fresh.up; lifeCur = fresh.cur;
-      if (fresh.complete) await store.put(ltKey, { dl: fresh.dl, up: fresh.up, cur: fresh.cur }, 21600);
-    } catch (e) {}
+  return undefined;
+}
+
+// One report added up across every vendor number -> { state, rows }, where state is
+// 'report' | 'none' (nothing sold) | 'pending' (not available) | 'missing' (try again next poll).
+// Once one vendor has a real report, another that says "not available" is a retired number
+// (the old individual account after moving to an LLC): count the day, don't throw it away.
+function report(S, frequency, date, settled) {
+  const id = `${frequency}:${date}`;
+  if (!S.memo.has(id)) S.memo.set(id, (async () => {
+    const parts = await Promise.all(S.vendors.map((v) => vendorReport(S, v, frequency, date, settled)));
+    if (parts.some((p) => p === undefined)) return { state: 'missing', rows: [] };
+    const rows = [].concat(...parts.filter(Boolean));
+    return { state: rows.length ? 'report' : parts.includes(null) ? 'pending' : 'none', rows };
+  })());
+  return S.memo.get(id);
+}
+
+// Everything before the current month (YYYY-MM): this year's earlier months from MONTHLY reports
+// and up to ten past years from YEARLY ones. Returns { rows, complete }.
+async function loadHistory(S, month, dayReport) {
+  const year = Number(month.slice(0, 4)), mo = Number(month.slice(5));
+  const out = { rows: [], complete: true };
+  const take = (r) => { if (r.state === 'missing') out.complete = false; else out.rows.push(...r.rows); };
+  const monthsOf = (y, n) => Array.from({ length: n }, (_, i) => `${y}-${String(n - i).padStart(2, '0')}`); // newest first
+  const sumMonths = (months) => Promise.all(months.map(async (m, i) => {
+    const justEnded = i === 0;
+    const r = await report(S, 'MONTHLY', m, !justEnded);
+    if (!justEnded || r.state !== 'pending') return take(r);
+    // Last month's MONTHLY report takes ~5 days to appear; until then add up its days.
+    const n = new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5)), 0)).getUTCDate();
+    const days = await Promise.all(Array.from({ length: n }, (_, k) => dayReport(`${m}-${String(k + 1).padStart(2, '0')}`)));
+    days.forEach(take);
+  }));
+  await sumMonths(monthsOf(year, mo - 1));
+  await Promise.all(Array.from({ length: 10 }, (_, i) => year - 1 - i).map(async (y, i) => {
+    const lastYearInJanuary = i === 0 && mo === 1; // its YEARLY report takes ~6 days; use its months until then
+    const r = await report(S, 'YEARLY', String(y), !lastYearInJanuary);
+    if (lastYearInJanuary && r.state === 'pending') await sumMonths(monthsOf(y, 12));
+    else take(r);
+  }));
+  return out;
+}
+
+async function fetchAppStore(cfg, S) {
+  const { store, appFilter } = S;
+  // Not everything could be read this poll: show the last complete result rather than a low number.
+  const incomplete = async () => {
+    if (S.fatal) throw S.fatal;
+    if (!S.authed) throw S.lastError || new Error('Could not reach Apple');
+    return (await store.get(S.lastKey)) || { ...EMPTY, updated_at: 'Warming up...' };
+  };
+
+  // --- daily reports: the newest possible day is yesterday, Pacific ---
+  const now = pacificNow();
+  const FRESH = 3; // the newest 3 days are always re-read (Apple can still restate them)
+  const freshFrom = shiftDay(now.date, -FRESH);
+  const dayReport = (d) => report(S, 'DAILY', d, d < freshFrom);
+  const recent = Array.from({ length: 36 }, (_, i) => shiftDay(now.date, -1 - i)); // 7-day search + a 30-day window
+  const days = {};
+  await Promise.all(recent.map(async (d) => { days[d] = await dayReport(d); }));
+  if (S.fatal || !S.authed) return incomplete();
+
+  // The newest day Apple has reported on: a report, or a believable "no sales" (reports are out
+  // by 8 AM Pacific the next day; before that, "no sales" may only mean "not yet").
+  let latest = null;
+  for (let i = 0; i < 7 && !latest; i++) {
+    const { state } = days[recent[i]];
+    if (state === 'missing') return incomplete();
+    if (state === 'report' || (state === 'none' && (i > 0 || now.hour >= 8))) latest = recent[i];
   }
-  const baseCur = Object.keys(lifeCur).sort((a, b) => lifeCur[b] - lifeCur[a])[0]
-    || Object.keys(w30.cur).sort((a, b) => w30.cur[b] - w30.cur[a])[0] || 'USD';
-  const allCurs = new Set([...Object.keys(t.cur), ...Object.keys(w7.cur), ...Object.keys(w30.cur), ...Object.keys(lifeCur)]);
-  const rates = allCurs.size > 1 ? await fxRates(baseCur) : null;
-  const tRev = toBase(t.cur, baseCur, rates), w7Rev = toBase(w7.cur, baseCur, rates), w30Rev = toBase(w30.cur, baseCur, rates), lifeRev = toBase(lifeCur, baseCur, rates);
-  const at = {};
-  for (let i = 0; i < 30; i++) { const dd = ymd(end - i * day); const a = byDate[dd]; if (!a) continue;
-    for (const [id, info] of Object.entries(a.apps)) { at[id] = at[id] || { name: info.name, downloads: 0, revenue: 0 }; if (info.name) at[id].name = info.name; at[id].downloads += info.downloads; at[id].revenue += info.revenue; } }
-  const ranked = Object.entries(at).sort((a, b) => b[1].downloads - a[1].downloads).slice(0, 6);
+  if (!latest) return { ...EMPTY };
+
+  // --- history (cached 6h) ---
+  const month = latest.slice(0, 7);
+  const skuToId = {};
+  for (const d in days) learnSkus(days[d].rows, skuToId);
+  const histKey = `${S.histKey}:${month}`;
+  let hist = await store.get(histKey);
+  if (!hist) {
+    const h = await loadHistory(S, month, dayReport);
+    if (!h.complete) return incomplete();
+    const skus = {}; learnSkus(h.rows, skus);
+    const { dl, up, cur } = aggregate(h.rows, appFilter, { ...skus, ...skuToId });
+    hist = { dl, up, cur, skus };
+    await store.put(histKey, hist, 21600);
+  }
+  const skus = { ...hist.skus, ...skuToId };
+
+  // --- windows, all ending on the latest reported day ---
+  const win = (dates) => dates.reduce((t, d) => aggregate(days[d].rows, appFilter, skus, t), newTotal());
+  const back = (n) => Array.from({ length: n }, (_, i) => shiftDay(latest, -i));
+  const monthDays = back(Number(latest.slice(8)));
+  if ([...back(30), ...monthDays].some((d) => days[d].state === 'missing')) return incomplete();
+  const t = win(back(1)), w7 = win(back(7)), w30 = win(back(30)), life = win(monthDays);
+  life.dl += hist.dl; life.up += hist.up; addMoney(life.cur, hist.cur);
+
+  // --- money: one display currency, USD whenever there is more than one ---
+  const used = [...new Set([t, w7, w30, life].flatMap((x) => Object.keys(x.cur).filter((c) => Math.abs(x.cur[c]) >= 0.005)))];
+  const baseCur = used.length === 1 ? used[0] : 'USD';
+  const rates = used.length > 1 ? await fxRates(baseCur, used, store) : {};
+  const cash = (cur) => money(toBase(cur, baseCur, rates));
+
+  const ranked = Object.entries(w30.apps).sort((a, b) => b[1].downloads - a[1].downloads).slice(0, 6);
   const meta = {};
   await Promise.all(ranked.map(async ([id]) => {
-    const x = (appFilter && id === appFilter) ? primaryMeta : await lookupITunes(id);
+    const x = /^\d+$/.test(id) ? await lookupITunes(id) : null;
     if (x) {
       meta[id] = {
         r: (x.averageUserRating != null) ? Number(x.averageUserRating).toFixed(1) : "-",
@@ -328,9 +391,9 @@ async function fetchAppStore(cfg, store) {
     }
   }));
   const apps = ranked.map(([id, a]) => ({
-    name: (meta[id] && meta[id].name) || a.name,
+    name: (meta[id] && meta[id].name) || a.name || id,
     icon: (meta[id] && meta[id].icon) || "",
-    downloads_30d: a.downloads, revenue_30d: money(a.revenue),
+    downloads_30d: a.downloads, revenue_30d: cash(a.cur),
     rating: (meta[id] && meta[id].r) || "-", ratings_count: (meta[id] && meta[id].c) || 0,
   }));
   const primary = apps[0] || { name: "", icon: "", rating: "-", ratings_count: 0 };
@@ -338,16 +401,18 @@ async function fetchAppStore(cfg, store) {
   // combined "All Apps" view; the totals are summed and the full layout lists each
   // app. With a featured app, the header is that one app as before.
   const multi = !appFilter && apps.length > 1;
-  return {
+  const result = {
     has_data: true, updated_at: latest,
     app_name: multi ? 'All Apps' : primary.name,
     app_icon: multi ? '' : (cfg.app_icon_url || primary.icon),
     app_rating: multi ? '-' : primary.rating,
     app_ratings_count: multi ? 0 : primary.ratings_count,
     app_count: apps.length,
-    downloads_day: t.dl, downloads_7d: w7.dl, downloads_30d: w30.dl, downloads_total: lifeDl,
-    updates_day: t.up, updates_7d: w7.up, updates_30d: w30.up, updates_total: lifeUp,
-    revenue_day: money(tRev), revenue_7d: money(w7Rev), revenue_30d: money(w30Rev), revenue_total: money(lifeRev),
+    downloads_day: t.dl, downloads_7d: w7.dl, downloads_30d: w30.dl, downloads_total: life.dl,
+    updates_day: t.up, updates_7d: w7.up, updates_30d: w30.up, updates_total: life.up,
+    revenue_day: cash(t.cur), revenue_7d: cash(w7.cur), revenue_30d: cash(w30.cur), revenue_total: cash(life.cur),
     currency: baseCur, apps,
   };
+  await store.put(S.lastKey, result, 259200); // shown if a later poll can't finish; expires after 3 days
+  return result;
 }
